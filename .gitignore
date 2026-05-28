@@ -1,6 +1,13 @@
 __pycache__/
 *.py[cod]
 .venv/
+venv/
 GeoLite2-Country.mmdb
 *.log
 *.pcap
+
+# Tooling / build artifacts
+.pytest_cache/
+build/
+dist/
+*.egg-info/

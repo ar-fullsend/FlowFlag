@@ -1,5 +1,8 @@
+# Runtime dependencies for the FlowFlag GUI.
+# For development/testing of flowflag.core only, just `pip install pytest`.
 customtkinter>=5.2.0
 scapy>=2.5.0
-geoip2>=4.8.0
 Pillow>=10.0.0
 psutil>=5.9.0
+# Optional: country lookups. Without it, countries show as "Unknown".
+geoip2>=4.8.0

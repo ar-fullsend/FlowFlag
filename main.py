@@ -1,325 +1,249 @@
 #!/usr/bin/env python3
-"""
-FlowFlag - Real-time TCP/UDP Conversation Analyzer with Country Flags
-for Windows
+"""FlowFlag - Real-time TCP/UDP Conversation Analyzer with Country Flags.
+
+A desktop GUI that shows live network conversations and the country each remote
+IP belongs to. Works on Windows (Npcap), Linux and macOS (libpcap).
 
 Requirements:
-- Npcap installed
-- Run as Administrator
-- GeoLite2-Country.mmdb in same folder (or update path)
+- A packet-capture backend: Npcap on Windows, libpcap on Linux/macOS.
+- Run with sufficient privileges (Administrator / root / sudo).
+- A GeoLite2-Country.mmdb file for country lookups (optional; without it
+  countries show as "Unknown").
+
+Run ``python main.py --help`` for command line options.
 """
 
-import customtkinter as ctk
-import tkinter as tk
-from tkinter import ttk, messagebox
-import threading
-import time
+from __future__ import annotations
+
+import argparse
+import logging
 import queue
-import os
-import psutil
+import threading
 from datetime import datetime
 
-from scapy.all import sniff, IP, TCP, UDP, conf
+import customtkinter as ctk
+from tkinter import ttk, messagebox
 
-import geoip2.database
+import psutil
+from scapy.all import sniff, IP, TCP, UDP
+
+from flowflag import __version__
+from flowflag.core import FlowTracker
+from flowflag.geo import GeoResolver
+
+log = logging.getLogger("flowflag")
 
 # ================== CONFIG ==================
-GEO_DB_PATH = "GeoLite2-Country.mmdb"  # Place the .mmdb file here
+DEFAULT_GEO_DB_PATH = "GeoLite2-Country.mmdb"
+DEFAULT_FILTER = "tcp or udp"
 UPDATE_INTERVAL_MS = 900
+MAX_FLOW_ROWS = 150
+MAX_ENDPOINT_ROWS = 100
 
-# Simple private IP check
-def is_private_ip(ip):
-    if ip.startswith(("10.", "192.168.", "127.")):
-        return True
-    if ip.startswith("172."):
-        try:
-            second = int(ip.split(".")[1])
-            if 16 <= second <= 31:
-                return True
-        except:
-            pass
-    return False
 
-# Emoji flag from 2-letter country code
-def country_code_to_flag(cc):
-    if not cc or cc.upper() in ("XX", ""):
-        return "🏳️"
-    try:
-        return "".join(chr(ord(c) + 127397) for c in cc.upper())
-    except:
-        return "🏳️"
+def _fmt_time(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch).strftime("%H:%M:%S")
+
+
+def _fmt_bytes(num: int) -> str:
+    """Human-readable byte count (1.2 KB, 3.4 MB, ...)."""
+    value = float(num)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if value < 1024 or unit == "TB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} TB"
+
 
 class FlowFlagApp:
-    def __init__(self):
+    def __init__(self, geo_db_path: str = DEFAULT_GEO_DB_PATH,
+                 default_filter: str = DEFAULT_FILTER,
+                 default_interface: str = "") -> None:
         self.root = ctk.CTk()
         self.root.title("FlowFlag - Real-time Network Conversations")
         self.root.geometry("1100x680")
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
 
-        self.geo_reader = None
-        self.load_geo_database()
+        self.geo = GeoResolver(geo_db_path)
+        self.tracker = FlowTracker(geo_lookup=self.geo.lookup)
 
-        self.flows = {}          # key -> dict with stats
-        self.endpoints = {}      # ip -> {'country': , 'flag': , 'bytes': , 'packets': }
-        self.lock = threading.Lock()
+        self.default_filter = default_filter
+        self.default_interface = default_interface
+
         self.stop_sniff = threading.Event()
-        self.update_queue = queue.Queue()
-        self.sniff_thread = None
-        self.selected_interface = None
+        self.update_queue: "queue.Queue[bool]" = queue.Queue()
+        self.sniff_thread: threading.Thread | None = None
 
         self.create_ui()
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.after(UPDATE_INTERVAL_MS, self.periodic_update)
 
-    def load_geo_database(self):
-        if os.path.exists(GEO_DB_PATH):
-            try:
-                self.geo_reader = geoip2.database.Reader(GEO_DB_PATH)
-                print("[INFO] GeoIP database loaded successfully")
-            except Exception as e:
-                print(f"[WARN] Could not load GeoIP DB: {e}")
-                self.geo_reader = None
-        else:
-            print("[INFO] No GeoLite2-Country.mmdb found. Countries will show as Unknown.")
-
-    def get_country_info(self, ip):
-        if is_private_ip(ip):
-            return "Private", "🏠"
-        if not self.geo_reader:
-            return "Unknown", "❓"
-        try:
-            response = self.geo_reader.country(ip)
-            country = response.country.name or "Unknown"
-            cc = response.country.iso_code or "XX"
-            flag = country_code_to_flag(cc)
-            return country, flag
-        except:
-            return "Unknown", "❓"
-
-    def create_ui(self):
-        # Top control bar
+    # ------------------------------------------------------------------ UI ---
+    def create_ui(self) -> None:
         top = ctk.CTkFrame(self.root, height=70)
         top.pack(fill="x", padx=10, pady=8)
 
-        ctk.CTkLabel(top, text="FlowFlag", font=ctk.CTkFont(size=22, weight="bold")).pack(side="left", padx=10)
+        ctk.CTkLabel(top, text="FlowFlag",
+                     font=ctk.CTkFont(size=22, weight="bold")).pack(side="left", padx=10)
 
-        # Interface selection
         ctk.CTkLabel(top, text="Interface:").pack(side="left", padx=(20, 5))
-        self.interface_var = ctk.StringVar()
-        self.interface_combo = ctk.CTkComboBox(top, variable=self.interface_var, width=220, values=self.get_interfaces())
+        self.interface_var = ctk.StringVar(value=self.default_interface)
+        self.interface_combo = ctk.CTkComboBox(
+            top, variable=self.interface_var, width=220, values=self.get_interfaces())
         self.interface_combo.pack(side="left")
 
-        # Filter
         ctk.CTkLabel(top, text="BPF Filter:").pack(side="left", padx=(15, 5))
-        self.filter_entry = ctk.CTkEntry(top, width=200, placeholder_text="tcp or udp")
+        self.filter_entry = ctk.CTkEntry(top, width=200, placeholder_text=DEFAULT_FILTER)
+        if self.default_filter:
+            self.filter_entry.insert(0, self.default_filter)
         self.filter_entry.pack(side="left")
 
-        # Buttons
-        self.start_btn = ctk.CTkButton(top, text="▶ Start Capture", width=140, command=self.start_capture)
+        self.start_btn = ctk.CTkButton(top, text="▶ Start Capture", width=140,
+                                        command=self.start_capture)
         self.start_btn.pack(side="left", padx=10)
 
-        self.stop_btn = ctk.CTkButton(top, text="⏹ Stop", width=100, fg_color="#aa3333", command=self.stop_capture, state="disabled")
+        self.stop_btn = ctk.CTkButton(top, text="⏹ Stop", width=100, fg_color="#aa3333",
+                                      command=self.stop_capture, state="disabled")
         self.stop_btn.pack(side="left")
 
-        ctk.CTkButton(top, text="Clear", width=80, command=self.clear_data).pack(side="left", padx=8)
+        ctk.CTkButton(top, text="Clear", width=80, command=self.clear_data).pack(
+            side="left", padx=8)
 
-        # Main content - Notebook style with two views
         self.notebook = ttk.Notebook(self.root)
         self.notebook.pack(fill="both", expand=True, padx=10, pady=5)
 
-        # Tab 1: Active Conversations
         self.tab_flows = ctk.CTkFrame(self.notebook)
         self.notebook.add(self.tab_flows, text="Active Conversations")
         self.create_flows_table(self.tab_flows)
 
-        # Tab 2: Endpoints
         self.tab_endpoints = ctk.CTkFrame(self.notebook)
         self.notebook.add(self.tab_endpoints, text="Unique Endpoints")
         self.create_endpoints_table(self.tab_endpoints)
 
-        # Status bar
-        self.status_label = ctk.CTkLabel(self.root, text="Ready. Run as Administrator + Npcap required.", anchor="w")
+        backend = "GeoIP active" if self.geo.available else "GeoIP unavailable (Unknown)"
+        self.status_label = ctk.CTkLabel(
+            self.root,
+            text=f"Ready. Requires admin/root privileges + capture backend. {backend}.",
+            anchor="w")
         self.status_label.pack(fill="x", padx=10, pady=4)
 
-    def get_interfaces(self):
-        interfaces = []
+    def get_interfaces(self) -> list[str]:
         try:
-            for iface, addrs in psutil.net_if_addrs().items():
-                # Prefer interfaces with IPv4
-                has_ipv4 = any(a.family == 2 for a in addrs)  # AF_INET
-                if has_ipv4:
-                    interfaces.append(iface)
-        except:
+            interfaces = [
+                iface
+                for iface, addrs in psutil.net_if_addrs().items()
+                if any(a.family == 2 for a in addrs)  # AF_INET
+            ]
+        except Exception:
             interfaces = ["eth0", "Wi-Fi", "Ethernet"]
         return interfaces or ["Any"]
 
-    def create_flows_table(self, parent):
-        columns = ("time", "proto", "src", "sport", "dst", "dport", "packets", "bytes", "last_seen")
+    def create_flows_table(self, parent) -> None:
+        columns = ("time", "proto", "src", "sport", "dst", "dport",
+                   "packets", "bytes", "last_seen")
         self.tree_flows = ttk.Treeview(parent, columns=columns, show="headings", height=18)
-
-        self.tree_flows.heading("time", text="First Seen")
-        self.tree_flows.heading("proto", text="Proto")
-        self.tree_flows.heading("src", text="Source IP")
-        self.tree_flows.heading("sport", text="SPort")
-        self.tree_flows.heading("dst", text="Destination IP")
-        self.tree_flows.heading("dport", text="DPort")
-        self.tree_flows.heading("packets", text="Packets")
-        self.tree_flows.heading("bytes", text="Bytes")
-        self.tree_flows.heading("last_seen", text="Last Seen")
-
-        self.tree_flows.column("time", width=140)
-        self.tree_flows.column("proto", width=60, anchor="center")
-        self.tree_flows.column("src", width=160)
-        self.tree_flows.column("sport", width=70, anchor="center")
-        self.tree_flows.column("dst", width=160)
-        self.tree_flows.column("dport", width=70, anchor="center")
-        self.tree_flows.column("packets", width=70, anchor="center")
-        self.tree_flows.column("bytes", width=90, anchor="center")
-        self.tree_flows.column("last_seen", width=140)
+        headers = {
+            "time": ("First Seen", 140, "w"), "proto": ("Proto", 60, "center"),
+            "src": ("Source IP", 160, "w"), "sport": ("SPort", 70, "center"),
+            "dst": ("Destination IP", 160, "w"), "dport": ("DPort", 70, "center"),
+            "packets": ("Packets", 70, "center"), "bytes": ("Bytes", 90, "center"),
+            "last_seen": ("Last Seen", 140, "w"),
+        }
+        for col, (text, width, anchor) in headers.items():
+            self.tree_flows.heading(col, text=text)
+            self.tree_flows.column(col, width=width, anchor=anchor)
 
         vsb = ttk.Scrollbar(parent, orient="vertical", command=self.tree_flows.yview)
         self.tree_flows.configure(yscrollcommand=vsb.set)
         self.tree_flows.pack(side="left", fill="both", expand=True)
         vsb.pack(side="right", fill="y")
 
-    def create_endpoints_table(self, parent):
+    def create_endpoints_table(self, parent) -> None:
         columns = ("ip", "flag", "country", "packets", "bytes", "connections")
         self.tree_endpoints = ttk.Treeview(parent, columns=columns, show="headings", height=18)
+        headers = {
+            "ip": ("IP Address", 180, "w"), "flag": ("Flag", 50, "center"),
+            "country": ("Country / Location", 200, "w"),
+            "packets": ("Packets", 90, "center"), "bytes": ("Total Bytes", 110, "center"),
+            "connections": ("Active Flows", 110, "center"),
+        }
+        for col, (text, width, anchor) in headers.items():
+            self.tree_endpoints.heading(col, text=text)
+            self.tree_endpoints.column(col, width=width, anchor=anchor)
 
-        self.tree_endpoints.heading("ip", text="IP Address")
-        self.tree_endpoints.heading("flag", text="Flag")
-        self.tree_endpoints.heading("country", text="Country / Location")
-        self.tree_endpoints.heading("packets", text="Packets")
-        self.tree_endpoints.heading("bytes", text="Total Bytes")
-        self.tree_endpoints.heading("connections", text="Active Flows")
-
-        self.tree_endpoints.column("ip", width=180)
-        self.tree_endpoints.column("flag", width=50, anchor="center")
-        self.tree_endpoints.column("country", width=200)
-        self.tree_endpoints.column("packets", width=90, anchor="center")
-        self.tree_endpoints.column("bytes", width=110, anchor="center")
-        self.tree_endpoints.column("connections", width=110, anchor="center")
-
-        vsb2 = ttk.Scrollbar(parent, orient="vertical", command=self.tree_endpoints.yview)
-        self.tree_endpoints.configure(yscrollcommand=vsb2.set)
+        vsb = ttk.Scrollbar(parent, orient="vertical", command=self.tree_endpoints.yview)
+        self.tree_endpoints.configure(yscrollcommand=vsb.set)
         self.tree_endpoints.pack(side="left", fill="both", expand=True)
-        vsb2.pack(side="right", fill="y")
+        vsb.pack(side="right", fill="y")
 
-    def make_flow_key(self, src_ip, src_port, dst_ip, dst_port, proto):
-        # Bidirectional key
-        if (src_ip, src_port) > (dst_ip, dst_port):
-            src_ip, src_port, dst_ip, dst_port = dst_ip, dst_port, src_ip, src_port
-        return f"{proto}:{src_ip}:{src_port}-{dst_ip}:{dst_port}"
-
-    def packet_handler(self, pkt):
+    # ------------------------------------------------------------- capture ---
+    def packet_handler(self, pkt) -> None:
         if IP not in pkt:
             return
-
         ip_layer = pkt[IP]
-        src_ip = ip_layer.src
-        dst_ip = ip_layer.dst
 
         if TCP in pkt:
-            proto = "TCP"
-            sport = pkt[TCP].sport
-            dport = pkt[TCP].dport
+            proto, l4 = "TCP", pkt[TCP]
         elif UDP in pkt:
-            proto = "UDP"
-            sport = pkt[UDP].sport
-            dport = pkt[UDP].dport
+            proto, l4 = "UDP", pkt[UDP]
         else:
             return
 
-        key = self.make_flow_key(src_ip, sport, dst_ip, dport, proto)
-        now = datetime.now().strftime("%H:%M:%S")
-        length = len(pkt)
+        self.tracker.record(
+            ip_layer.src, l4.sport, ip_layer.dst, l4.dport, proto, len(pkt))
 
-        with self.lock:
-            if key not in self.flows:
-                self.flows[key] = {
-                    "first_seen": now,
-                    "proto": proto,
-                    "src": src_ip,
-                    "sport": sport,
-                    "dst": dst_ip,
-                    "dport": dport,
-                    "packets": 0,
-                    "bytes": 0,
-                    "last_seen": now
-                }
-            self.flows[key]["packets"] += 1
-            self.flows[key]["bytes"] += length
-            self.flows[key]["last_seen"] = now
-
-            # Update endpoints
-            for ip in (src_ip, dst_ip):
-                if ip not in self.endpoints:
-                    country, flag = self.get_country_info(ip)
-                    self.endpoints[ip] = {
-                        "country": country,
-                        "flag": flag,
-                        "packets": 0,
-                        "bytes": 0,
-                        "flows": set()
-                    }
-                self.endpoints[ip]["packets"] += 1
-                self.endpoints[ip]["bytes"] += length
-                self.endpoints[ip]["flows"].add(key)
-
-        # Signal UI update (non-blocking)
         try:
             self.update_queue.put_nowait(True)
-        except:
+        except queue.Full:
             pass
 
-    def start_capture(self):
-        iface = self.interface_var.get()
+    def start_capture(self) -> None:
+        iface = self.interface_var.get().strip()
         if not iface or iface == "Any":
-            iface = None  # Scapy will use default
+            iface = None
 
-        bpf_filter = self.filter_entry.get().strip() or "tcp or udp"
+        bpf_filter = self.filter_entry.get().strip() or DEFAULT_FILTER
 
         self.stop_sniff.clear()
         self.start_btn.configure(state="disabled")
         self.stop_btn.configure(state="normal")
-        self.status_label.configure(text=f"Capturing on {iface or 'default interface'} | Filter: {bpf_filter}")
+        self.status_label.configure(
+            text=f"Capturing on {iface or 'default interface'} | Filter: {bpf_filter}")
 
-        def sniff_loop():
+        def sniff_loop() -> None:
             try:
-                sniff(
-                    iface=iface,
-                    filter=bpf_filter,
-                    prn=self.packet_handler,
-                    stop_filter=lambda x: self.stop_sniff.is_set(),
-                    store=False
-                )
-            except Exception as e:
-                print(f"[SNiff ERROR] {e}")
-                self.root.after(0, lambda: messagebox.showerror("Capture Error", str(e)))
+                sniff(iface=iface, filter=bpf_filter, prn=self.packet_handler,
+                      stop_filter=lambda _pkt: self.stop_sniff.is_set(), store=False)
+            except Exception as exc:
+                log.error("Capture error: %s", exc)
+                self.root.after(0, lambda: messagebox.showerror("Capture Error", str(exc)))
+                self.root.after(0, self._reset_buttons)
 
         self.sniff_thread = threading.Thread(target=sniff_loop, daemon=True)
         self.sniff_thread.start()
 
-    def stop_capture(self):
-        self.stop_sniff.set()
+    def _reset_buttons(self) -> None:
         self.start_btn.configure(state="normal")
         self.stop_btn.configure(state="disabled")
+
+    def stop_capture(self) -> None:
+        self.stop_sniff.set()
+        self._reset_buttons()
         self.status_label.configure(text="Capture stopped.")
 
-    def clear_data(self):
-        with self.lock:
-            self.flows.clear()
-            self.endpoints.clear()
+    def clear_data(self) -> None:
+        self.tracker.clear()
         self.refresh_tables()
 
-    def periodic_update(self):
-        # Drain queue
+    # -------------------------------------------------------------- update ---
+    def periodic_update(self) -> None:
         updated = False
         while not self.update_queue.empty():
             try:
                 self.update_queue.get_nowait()
                 updated = True
-            except:
+            except queue.Empty:
                 break
 
         if updated:
@@ -327,48 +251,58 @@ class FlowFlagApp:
 
         self.root.after(UPDATE_INTERVAL_MS, self.periodic_update)
 
-    def refresh_tables(self):
-        with self.lock:
-            flows_snapshot = list(self.flows.values())
-            endpoints_snapshot = list(self.endpoints.items())
+    def refresh_tables(self) -> None:
+        flows = self.tracker.snapshot_flows()
+        endpoints = self.tracker.snapshot_endpoints()
 
-        # === Update Flows Table ===
-        for item in self.tree_flows.get_children():
-            self.tree_flows.delete(item)
-
-        for flow in sorted(flows_snapshot, key=lambda x: x["last_seen"], reverse=True)[:150]:  # limit rows
+        self.tree_flows.delete(*self.tree_flows.get_children())
+        for flow in sorted(flows, key=lambda f: f.last_seen, reverse=True)[:MAX_FLOW_ROWS]:
             self.tree_flows.insert("", "end", values=(
-                flow["first_seen"],
-                flow["proto"],
-                flow["src"],
-                flow["sport"],
-                flow["dst"],
-                flow["dport"],
-                flow["packets"],
-                flow["bytes"],
-                flow["last_seen"]
-            ))
+                _fmt_time(flow.first_seen), flow.proto, flow.src, flow.sport,
+                flow.dst, flow.dport, flow.packets, _fmt_bytes(flow.bytes),
+                _fmt_time(flow.last_seen)))
 
-        # === Update Endpoints Table ===
-        for item in self.tree_endpoints.get_children():
-            self.tree_endpoints.delete(item)
-
-        for ip, data in sorted(endpoints_snapshot, key=lambda x: x[1]["bytes"], reverse=True)[:100]:
+        self.tree_endpoints.delete(*self.tree_endpoints.get_children())
+        for ip, data in sorted(
+                endpoints, key=lambda kv: kv[1].bytes, reverse=True)[:MAX_ENDPOINT_ROWS]:
             self.tree_endpoints.insert("", "end", values=(
-                ip,
-                data["flag"],
-                data["country"],
-                data["packets"],
-                data["bytes"],
-                len(data["flows"])
-            ))
+                ip, data.flag, data.country, data.packets,
+                _fmt_bytes(data.bytes), len(data.flows)))
 
-    def run(self):
+    def on_close(self) -> None:
+        self.stop_sniff.set()
+        self.geo.close()
+        self.root.destroy()
+
+    def run(self) -> None:
         self.root.mainloop()
 
 
-if __name__ == "__main__":
-    print("FlowFlag starting...")
-    print("Make sure you run this as Administrator and have Npcap + GeoLite2 DB ready.")
-    app = FlowFlagApp()
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--geo-db", default=DEFAULT_GEO_DB_PATH,
+                        help="Path to GeoLite2-Country.mmdb (default: %(default)s)")
+    parser.add_argument("--filter", default=DEFAULT_FILTER,
+                        help="Initial BPF capture filter (default: %(default)r)")
+    parser.add_argument("--interface", default="",
+                        help="Pre-select a capture interface by name")
+    parser.add_argument("-v", "--verbose", action="store_true", help="Enable debug logging")
+    parser.add_argument("--version", action="version", version=f"FlowFlag {__version__}")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+
+    log.info("FlowFlag %s starting...", __version__)
+    log.info("Ensure you have a capture backend (Npcap/libpcap) and admin/root rights.")
+    app = FlowFlagApp(geo_db_path=args.geo_db, default_filter=args.filter,
+                      default_interface=args.interface)
     app.run()
+
+
+if __name__ == "__main__":
+    main()
